@@ -91,8 +91,19 @@
 <div id="hint">左键拖动平移 · 右键拖动 / Ctrl+拖动 旋转俯仰 · 滚轮缩放</div>
 
 <script>
-const TERRAIN_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
-const TERRAIN_MAXZ = 15;
+// 瓦片服务器只支持 HTTP/1.1（每个域名 6 个并发），用同一份数据的多个域名分流来提高并发。
+const DEM_HOSTS = [
+  'https://s3.amazonaws.com/elevation-tiles-prod', 'https://elevation-tiles-prod.s3.amazonaws.com',
+  'https://s3.us-east-1.amazonaws.com/elevation-tiles-prod', 'https://elevation-tiles-prod.s3.us-east-1.amazonaws.com',
+  'https://s3.dualstack.us-east-1.amazonaws.com/elevation-tiles-prod', 'https://elevation-tiles-prod.s3.dualstack.us-east-1.amazonaws.com',
+];
+const DEM_TILES = DEM_HOSTS.map(h => h + '/terrarium/{z}/{x}/{y}.png');
+const SAT_TILES = ['server', 'services'].map(h => `https://${h}.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}`);
+const demUrl = (z, x, y) => `${DEM_HOSTS[(x + y) % DEM_HOSTS.length]}/terrarium/${z}/${x}/${y}.png`;
+const TERRAIN_MAXZ = 15;      // 提取高度图时可用的最高层级
+const VIEW_DEM_MAXZ = 12;     // 3D 显示用的地形层级：z12 ≈ 30 m/px，已是源数据在中国的真实精度，再高只是插值
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+maplibregl.setMaxParallelImageRequests(48);
 const MAX_SIDE = 8192;
 const $ = id => document.getElementById(id);
 
@@ -113,18 +124,18 @@ const style = {
   projection: { type: 'globe' },
   sources: {
     sat: { type: 'raster', tileSize: 256, maxzoom: 18,
-      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+      tiles: SAT_TILES,
       attribution: 'Imagery © Esri, Maxar, Earthstar Geographics' },
-    dem: { type: 'raster-dem', tiles: [TERRAIN_URL], tileSize: 256, maxzoom: TERRAIN_MAXZ, encoding: 'terrarium',
+    dem: { type: 'raster-dem', tiles: DEM_TILES, tileSize: 256, maxzoom: VIEW_DEM_MAXZ, encoding: 'terrarium',
       attribution: 'Terrain: Mapzen / AWS Terrain Tiles (SRTM, GMTED, ETOPO1…)' },
-    demShade: { type: 'raster-dem', tiles: [TERRAIN_URL], tileSize: 256, maxzoom: TERRAIN_MAXZ, encoding: 'terrarium' },
+    demShade: { type: 'raster-dem', tiles: DEM_TILES, tileSize: 256, maxzoom: VIEW_DEM_MAXZ, encoding: 'terrarium' },
     sel: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
   },
   layers: [
     { id: 'bg', type: 'background', paint: { 'background-color': '#c9c4b8' } },
     { id: 'sat', type: 'raster', source: 'sat' },
-    { id: 'shade', type: 'hillshade', source: 'demShade',
-      paint: { 'hillshade-exaggeration': 0.35, 'hillshade-shadow-color': '#20242c' } },
+    { id: 'shade', type: 'hillshade', source: 'demShade', layout: { visibility: 'none' },   // 仅“纯地形晕渲”时加载
+      paint: { 'hillshade-exaggeration': 0.9, 'hillshade-shadow-color': '#20242c' } },
     { id: 'sel-fill', type: 'fill', source: 'sel', paint: { 'fill-color': '#ffb347', 'fill-opacity': 0.12 } },
     { id: 'sel-line', type: 'line', source: 'sel', paint: { 'line-color': '#ffb347', 'line-width': 2 } },
   ],
@@ -156,7 +167,7 @@ $('coord').onkeydown = e => { if (e.key === 'Enter') $('go').click(); };
 $('base').onchange = e => {
   const sat = e.target.value === 'sat';
   map.setLayoutProperty('sat', 'visibility', sat ? 'visible' : 'none');
-  map.setPaintProperty('shade', 'hillshade-exaggeration', sat ? 0.35 : 0.9);
+  map.setLayoutProperty('shade', 'visibility', sat ? 'none' : 'visible');
 };
 $('exag').oninput = e => { $('exagV').textContent = (+e.target.value).toFixed(1) + '×';
   map.setTerrain({ source: 'dem', exaggeration: +e.target.value }); };
@@ -258,7 +269,7 @@ $('extract').onclick = async () => {
       const cv = new OffscreenCanvas(256, 256), ctx = cv.getContext('2d', { willReadFrequently: true });
       while (jobs.length) {
         const [tx, ty] = jobs.pop();
-        const url = TERRAIN_URL.replace('{z}', p.z).replace('{x}', ((tx % n) + n) % n).replace('{y}', ty);
+        const url = demUrl(p.z, ((tx % n) + n) % n, ty);
         let px = null;
         for (let attempt = 0; attempt < 3 && !px; attempt++) {
           try {
@@ -278,7 +289,7 @@ $('extract').onclick = async () => {
         prog.value = ++done / ((p.tx1 - p.tx0 + 1) * (p.ty1 - p.ty0 + 1));
       }
     };
-    await Promise.all(Array.from({ length: 8 }, worker));
+    await Promise.all(Array.from({ length: 30 }, worker));
 
     btn.textContent = '编码中…';
     const voids = $('fillVoid').checked ? fillVoids(H, p.W, p.H, p.mpp) : 0;
@@ -404,6 +415,22 @@ async function encodePng16(u16, W, H) {
   dv.setUint32(0, W); dv.setUint32(4, H); ihdr[8] = 16; ihdr[9] = 0;
   return new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', z), chunk('IEND', new Uint8Array(0))], { type: 'image/png' });
 }
+// ---------- 后台预缓存：中国范围的低层级概览瓦片（每台设备只做一次） ----------
+map.once('idle', async () => {
+  try { if (localStorage.getItem('y-preload') === '1' || !navigator.serviceWorker?.controller) return; } catch { return; }
+  const urls = [];
+  for (let z = 3; z <= 7; z++) {
+    const x0 = Math.floor(lng2x(73, z) / 256), x1 = Math.floor(lng2x(135, z) / 256);
+    const y0 = Math.floor(lat2y(54, z) / 256), y1 = Math.floor(lat2y(18, z) / 256);
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++)
+      urls.push(demUrl(z, x, y), SAT_TILES[(x + y) % 2].replace('{z}', z).replace('{y}', y).replace('{x}', x));
+  }
+  let fail = 0;
+  const run = async () => { while (urls.length) { try { await fetch(urls.pop()); } catch { fail++; } } };
+  await Promise.all(Array.from({ length: 6 }, run));
+  if (!fail) try { localStorage.setItem('y-preload', '1'); } catch {}
+});
+
 window.__test = { setBbox, planExtract, get result() { return result; } };
 </script>
 </body>
