@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Y-Browser · 3D 地形浏览与高度图提取</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.js"></script>
+<style>
+  :root { --bg:#14161a; --panel:#1c1f25ee; --line:#333842; --fg:#e6e8ec; --dim:#8b93a1; --acc:#ffb347; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font: 13px/1.5 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; }
+  #map { position:absolute; inset:0; }
+  #panel { position:absolute; top:12px; left:12px; width:300px; max-height:calc(100% - 24px); overflow:auto;
+    background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; backdrop-filter: blur(8px); }
+  h1 { font-size:15px; margin:0 0 2px; letter-spacing:.5px; }
+  .sub { color:var(--dim); font-size:11px; margin-bottom:10px; }
+  h2 { font-size:11px; color:var(--dim); font-weight:600; margin:14px 0 6px; text-transform:uppercase; letter-spacing:1px; }
+  label { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:5px 0; }
+  select, input[type=text], input[type=number] { background:#0f1114; color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:5px 7px; font:inherit; min-width:0; }
+  select { flex:1; } input[type=range] { flex:1; accent-color:var(--acc); }
+  button { background:#2a2f38; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 10px;
+    font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--acc); }
+  button.primary { background:var(--acc); color:#1a1200; border-color:var(--acc); font-weight:600; }
+  button.on { outline:2px solid var(--acc); }
+  button:disabled { opacity:.4; cursor:default; }
+  .row { display:flex; gap:6px; } .row > * { flex:1; }
+  .info { font: 11px/1.6 ui-monospace, Menlo, monospace; color:var(--dim); white-space:pre-wrap; margin-top:6px; }
+  .info b { color:var(--fg); font-weight:500; }
+  #preview { width:100%; display:none; margin-top:8px; border:1px solid var(--line); border-radius:6px; image-rendering:auto; background:#000; }
+  #selLayer { position:absolute; inset:0; display:none; cursor:crosshair; z-index:5; }
+  #selBox { position:absolute; border:1.5px solid var(--acc); background:#ffb34722; display:none; }
+  #hint { position:absolute; bottom:34px; left:50%; transform:translateX(-50%); background:var(--panel);
+    border:1px solid var(--line); border-radius:20px; padding:5px 14px; font-size:12px; color:var(--dim); pointer-events:none; }
+  progress { width:100%; height:6px; display:none; margin-top:8px; accent-color:var(--acc); }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="selLayer"><div id="selBox"></div></div>
+
+<div id="panel">
+  <h1>Y-Browser</h1>
+  <div class="sub">3D 地形浏览 · 框选提取高度图</div>
+
+  <h2>定位</h2>
+  <label><select id="place"></select></label>
+  <div class="row">
+    <input id="coord" type="text" placeholder="纬度, 经度  例 30.05, 101.96">
+    <button id="go" style="flex:0 0 52px">前往</button>
+  </div>
+
+  <h2>显示</h2>
+  <label>底图
+    <select id="base">
+      <option value="sat">卫星影像</option>
+      <option value="shade">纯地形晕渲</option>
+    </select>
+  </label>
+  <label>地形夸张 <input id="exag" type="range" min="0.5" max="4" step="0.1" value="1.5"><span id="exagV">1.5×</span></label>
+  <label>球面投影 <input id="globe" type="checkbox" checked></label>
+
+  <h2>高度图提取</h2>
+  <div class="row">
+    <button id="selBtn">▢ 框选区域</button>
+    <button id="clrBtn" disabled>清除</button>
+  </div>
+  <label>目标分辨率
+    <select id="res">
+      <option value="1024">≈ 1024 px</option>
+      <option value="2048" selected>≈ 2048 px</option>
+      <option value="4096">≈ 4096 px</option>
+      <option value="8192">最高 (≤ 8192 px)</option>
+    </select>
+  </label>
+  <label>海面以下归零 <input id="clampSea" type="checkbox" checked></label>
+  <label>修补数据空洞 <input id="fillVoid" type="checkbox" checked></label>
+  <div class="info" id="selInfo">尚未框选区域</div>
+  <button id="extract" class="primary" style="width:100%;margin-top:8px" disabled>提取高度图</button>
+  <progress id="prog" max="1" value="0"></progress>
+  <canvas id="preview"></canvas>
+  <div class="info" id="outInfo"></div>
+  <div class="row" id="dlRow" style="display:none;margin-top:8px">
+    <button id="dlPng">下载 16-bit PNG</button>
+    <button id="dlJson">下载元数据</button>
+  </div>
+</div>
+<div id="hint">左键拖动平移 · 右键拖动 / Ctrl+拖动 旋转俯仰 · 滚轮缩放</div>
+
+<script>
+const TERRAIN_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+const TERRAIN_MAXZ = 15;
+const MAX_SIDE = 8192;
+const $ = id => document.getElementById(id);
+
+const PLACES = [
+  ['贡嘎山 · 四川', 29.596, 101.879, 10.5], ['珠穆朗玛峰', 27.988, 86.925, 11],
+  ['梅里雪山 · 云南', 28.44, 98.68, 11], ['虎跳峡 · 云南', 27.21, 100.13, 11.5],
+  ['张家界 · 湖南', 29.345, 110.48, 12], ['黄山 · 安徽', 30.13, 118.17, 12],
+  ['华山 · 陕西', 34.48, 110.08, 12.5], ['泰山 · 山东', 36.255, 117.105, 12],
+  ['桂林阳朔 · 广西', 24.78, 110.49, 12], ['长江三峡 · 巫峡', 31.04, 110.05, 11.5],
+  ['天山博格达峰 · 新疆', 43.80, 88.33, 10.5], ['祁连山 · 甘肃', 38.6, 99.5, 9.5],
+  ['长白山天池 · 吉林', 42.006, 128.057, 11.5], ['雅鲁藏布大峡谷', 29.77, 95.0, 10],
+  ['太行山 · 山西', 36.2, 113.7, 10.5], ['武夷山 · 福建', 27.72, 117.68, 11.5],
+  ['中国全景', 35, 104, 3.6],
+];
+
+const style = {
+  version: 8,
+  projection: { type: 'globe' },
+  sources: {
+    sat: { type: 'raster', tileSize: 256, maxzoom: 18,
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+      attribution: 'Imagery © Esri, Maxar, Earthstar Geographics' },
+    dem: { type: 'raster-dem', tiles: [TERRAIN_URL], tileSize: 256, maxzoom: TERRAIN_MAXZ, encoding: 'terrarium',
+      attribution: 'Terrain: Mapzen / AWS Terrain Tiles (SRTM, GMTED, ETOPO1…)' },
+    demShade: { type: 'raster-dem', tiles: [TERRAIN_URL], tileSize: 256, maxzoom: TERRAIN_MAXZ, encoding: 'terrarium' },
+    sel: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
+  },
+  layers: [
+    { id: 'bg', type: 'background', paint: { 'background-color': '#c9c4b8' } },
+    { id: 'sat', type: 'raster', source: 'sat' },
+    { id: 'shade', type: 'hillshade', source: 'demShade',
+      paint: { 'hillshade-exaggeration': 0.35, 'hillshade-shadow-color': '#20242c' } },
+    { id: 'sel-fill', type: 'fill', source: 'sel', paint: { 'fill-color': '#ffb347', 'fill-opacity': 0.12 } },
+    { id: 'sel-line', type: 'line', source: 'sel', paint: { 'line-color': '#ffb347', 'line-width': 2 } },
+  ],
+  terrain: { source: 'dem', exaggeration: 1.5 },
+  sky: { 'sky-color': '#86b6e8', 'horizon-color': '#dfe9f2', 'fog-color': '#dfe9f2',
+         'sky-horizon-blend': 0.6, 'horizon-fog-blend': 0.6, 'fog-ground-blend': 0.2,
+         'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 6, 0.6, 9, 0] },
+};
+
+const map = new maplibregl.Map({
+  container: 'map', style, center: [PLACES[0][2], PLACES[0][1]], zoom: PLACES[0][3],
+  pitch: 62, bearing: -20, maxPitch: 85, hash: true, canvasContextAttributes: { antialias: true },
+});
+window.map = map;
+map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
+map.boxZoom.disable();
+
+// ---------- 定位 / 显示 ----------
+PLACES.forEach((p, i) => $('place').add(new Option(p[0], i)));
+$('place').onchange = e => { const p = PLACES[e.target.value];
+  map.flyTo({ center: [p[2], p[1]], zoom: p[3], pitch: p[3] < 5 ? 0 : 62, bearing: p[3] < 5 ? 0 : -20 }); };
+$('go').onclick = () => {
+  const m = $('coord').value.split(/[,，\s]+/).map(Number).filter(n => !isNaN(n));
+  if (m.length < 2 || Math.abs(m[0]) > 85 || Math.abs(m[1]) > 180) return alert('请输入 “纬度, 经度”，例如 30.05, 101.96');
+  map.flyTo({ center: [m[1], m[0]], zoom: 11.5, pitch: 60 });
+};
+$('coord').onkeydown = e => { if (e.key === 'Enter') $('go').click(); };
+$('base').onchange = e => {
+  const sat = e.target.value === 'sat';
+  map.setLayoutProperty('sat', 'visibility', sat ? 'visible' : 'none');
+  map.setPaintProperty('shade', 'hillshade-exaggeration', sat ? 0.35 : 0.9);
+};
+$('exag').oninput = e => { $('exagV').textContent = (+e.target.value).toFixed(1) + '×';
+  map.setTerrain({ source: 'dem', exaggeration: +e.target.value }); };
+$('globe').onchange = e => map.setProjection({ type: e.target.checked ? 'globe' : 'mercator' });
+
+// ---------- 框选 ----------
+let bbox = null;            // {w,s,e,n}
+let savedView = null;
+const layer = $('selLayer'), box = $('selBox');
+
+function setSelecting(on) {
+  $('selBtn').classList.toggle('on', on);
+  if (!on) { layer.style.display = 'none'; box.style.display = 'none'; return; }
+  savedView = { pitch: map.getPitch(), bearing: map.getBearing() };
+  const ready = () => { layer.style.display = 'block'; };
+  if (map.getPitch() < 0.5 && Math.abs(map.getBearing()) < 0.5) ready();
+  else { map.easeTo({ pitch: 0, bearing: 0, duration: 500 }); setTimeout(ready, 600); }
+  $('hint').textContent = '在地图上拖出一个矩形 · Esc 取消';
+}
+$('selBtn').onclick = () => setSelecting(!$('selBtn').classList.contains('on'));
+addEventListener('keydown', e => { if (e.key === 'Escape') endSelecting(false); });
+
+function endSelecting(restore) {
+  setSelecting(false);
+  $('hint').textContent = '左键拖动平移 · 右键拖动 / Ctrl+拖动 旋转俯仰 · 滚轮缩放';
+  if (restore && savedView && savedView.pitch > 1) map.easeTo({ ...savedView, duration: 700 });
+}
+
+let drag = null;
+layer.onpointerdown = e => { drag = { x: e.clientX, y: e.clientY }; layer.setPointerCapture(e.pointerId);
+  Object.assign(box.style, { display: 'block', left: e.clientX + 'px', top: e.clientY + 'px', width: 0, height: 0 }); };
+layer.onpointermove = e => { if (!drag) return;
+  Object.assign(box.style, { left: Math.min(drag.x, e.clientX) + 'px', top: Math.min(drag.y, e.clientY) + 'px',
+    width: Math.abs(e.clientX - drag.x) + 'px', height: Math.abs(e.clientY - drag.y) + 'px' }); };
+layer.onpointerup = e => {
+  if (!drag) return;
+  const d = drag; drag = null;
+  if (Math.abs(e.clientX - d.x) < 6 || Math.abs(e.clientY - d.y) < 6) { box.style.display = 'none'; return; }
+  const r = map.getContainer().getBoundingClientRect();
+  const pts = [[d.x, d.y], [e.clientX, d.y], [e.clientX, e.clientY], [d.x, e.clientY]]
+    .map(p => map.unproject([p[0] - r.left, p[1] - r.top]));
+  setBbox({ w: Math.min(...pts.map(p => p.lng)), e: Math.max(...pts.map(p => p.lng)),
+            s: Math.max(-85, Math.min(...pts.map(p => p.lat))), n: Math.min(85, Math.max(...pts.map(p => p.lat))) });
+  endSelecting(true);
+};
+
+function setBbox(b) {
+  bbox = b;
+  map.getSource('sel').setData(b ? { type: 'Feature', geometry: { type: 'Polygon',
+    coordinates: [[[b.w, b.s], [b.e, b.s], [b.e, b.n], [b.w, b.n], [b.w, b.s]]] } }
+    : { type: 'FeatureCollection', features: [] });
+  $('extract').disabled = $('clrBtn').disabled = !b;
+  updateSelInfo();
+}
+$('clrBtn').onclick = () => { setBbox(null); };
+$('res').onchange = updateSelInfo;
+
+// ---------- Web Mercator 像素换算 ----------
+const lng2x = (lng, z) => (lng + 180) / 360 * 256 * 2 ** z;
+const lat2y = (lat, z) => { const s = Math.sin(lat * Math.PI / 180);
+  return (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * 256 * 2 ** z; };
+
+function planExtract() {
+  const target = +$('res').value;
+  const w0 = lng2x(bbox.e, 0) - lng2x(bbox.w, 0), h0 = lat2y(bbox.s, 0) - lat2y(bbox.n, 0);
+  let z = Math.min(TERRAIN_MAXZ, Math.max(0, Math.round(Math.log2(target / Math.max(w0, h0)))));
+  while (z > 0 && Math.max(w0, h0) * 2 ** z > MAX_SIDE) z--;
+  const x0 = Math.floor(lng2x(bbox.w, z)), y0 = Math.floor(lat2y(bbox.n, z));
+  const W = Math.max(1, Math.round(w0 * 2 ** z)), H = Math.max(1, Math.round(h0 * 2 ** z));
+  const midLat = (bbox.s + bbox.n) / 2;
+  const mpp = 156543.03392 * Math.cos(midLat * Math.PI / 180) / 2 ** z;
+  return { z, x0, y0, W, H, mpp, tx0: x0 >> 8, ty0: y0 >> 8, tx1: (x0 + W - 1) >> 8, ty1: (y0 + H - 1) >> 8 };
+}
+
+function updateSelInfo() {
+  if (!bbox) { $('selInfo').textContent = '尚未框选区域'; return; }
+  const p = planExtract();
+  const tiles = (p.tx1 - p.tx0 + 1) * (p.ty1 - p.ty0 + 1);
+  $('selInfo').innerHTML =
+    `范围  <b>${bbox.s.toFixed(4)}°–${bbox.n.toFixed(4)}°N</b>\n      <b>${bbox.w.toFixed(4)}°–${bbox.e.toFixed(4)}°E</b>\n` +
+    `实地  <b>${(p.W * p.mpp / 1000).toFixed(1)} × ${(p.H * p.mpp / 1000).toFixed(1)} km</b>\n` +
+    `输出  <b>${p.W} × ${p.H} px</b>  (z${p.z}, ${p.mpp.toFixed(1)} m/px, ${tiles} 瓦片)`;
+}
+
+// ---------- 提取 ----------
+let result = null;
+$('extract').onclick = async () => {
+  if (!bbox) return;
+  const p = planExtract();
+  const btn = $('extract'), prog = $('prog');
+  btn.disabled = true; btn.textContent = '下载瓦片中…'; prog.style.display = 'block'; prog.value = 0;
+  try {
+    const H = new Float32Array(p.W * p.H);
+    const jobs = [];
+    for (let ty = p.ty0; ty <= p.ty1; ty++) for (let tx = p.tx0; tx <= p.tx1; tx++) jobs.push([tx, ty]);
+    let done = 0;
+    const n = 2 ** p.z;
+    const worker = async () => {
+      const cv = new OffscreenCanvas(256, 256), ctx = cv.getContext('2d', { willReadFrequently: true });
+      while (jobs.length) {
+        const [tx, ty] = jobs.pop();
+        const url = TERRAIN_URL.replace('{z}', p.z).replace('{x}', ((tx % n) + n) % n).replace('{y}', ty);
+        let px = null;
+        for (let attempt = 0; attempt < 3 && !px; attempt++) {
+          try {
+            const res = await fetch(url);
+            if (!res.ok) throw new Error(res.status);
+            const bmp = await createImageBitmap(await res.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+            ctx.drawImage(bmp, 0, 0); bmp.close();
+            px = ctx.getImageData(0, 0, 256, 256).data;
+          } catch (err) { if (attempt === 2) throw new Error(`瓦片下载失败 ${p.z}/${tx}/${ty}: ${err.message}`); }
+        }
+        const ox = tx * 256 - p.x0, oy = ty * 256 - p.y0;
+        const xs = Math.max(0, -ox), xe = Math.min(256, p.W - ox), ys = Math.max(0, -oy), ye = Math.min(256, p.H - oy);
+        for (let y = ys; y < ye; y++) {
+          let o = (oy + y) * p.W + ox + xs, i = (y * 256 + xs) * 4;
+          for (let x = xs; x < xe; x++, i += 4) H[o++] = px[i] * 256 + px[i + 1] + px[i + 2] / 256 - 32768;
+        }
+        prog.value = ++done / ((p.tx1 - p.tx0 + 1) * (p.ty1 - p.ty0 + 1));
+      }
+    };
+    await Promise.all(Array.from({ length: 8 }, worker));
+
+    btn.textContent = '编码中…';
+    const voids = $('fillVoid').checked ? fillVoids(H, p.W, p.H, p.mpp) : 0;
+    const clamp = $('clampSea').checked;
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < H.length; i++) { let v = H[i]; if (clamp && v < 0) v = H[i] = 0; if (v < lo) lo = v; if (v > hi) hi = v; }
+    const span = hi - lo || 1;
+    const u16 = new Uint16Array(H.length);
+    for (let i = 0; i < H.length; i++) u16[i] = Math.round((H[i] - lo) / span * 65535);
+
+    // 预览（8-bit）
+    const pv = $('preview'), s = Math.min(1, 560 / p.W);
+    const full = new OffscreenCanvas(p.W, p.H), fctx = full.getContext('2d');
+    const img = fctx.createImageData(p.W, p.H);
+    for (let i = 0, j = 0; i < u16.length; i++, j += 4) { img.data[j] = img.data[j + 1] = img.data[j + 2] = u16[i] >> 8; img.data[j + 3] = 255; }
+    fctx.putImageData(img, 0, 0);
+    pv.width = Math.round(p.W * s); pv.height = Math.round(p.H * s);
+    pv.getContext('2d').drawImage(full, 0, 0, pv.width, pv.height);
+    pv.style.display = 'block';
+
+    const png = await encodePng16(u16, p.W, p.H);
+    const name = `heightmap_${((bbox.s + bbox.n) / 2).toFixed(3)}N_${((bbox.w + bbox.e) / 2).toFixed(3)}E_z${p.z}_${p.W}x${p.H}`;
+    const meta = {
+      bbox_wgs84: { west: bbox.w, south: bbox.s, east: bbox.e, north: bbox.n },
+      projection: 'EPSG:3857 (Web Mercator)', zoom: p.z, width_px: p.W, height_px: p.H,
+      meters_per_pixel: +p.mpp.toFixed(3), width_m: +(p.W * p.mpp).toFixed(1), height_m: +(p.H * p.mpp).toFixed(1),
+      elevation_min_m: +lo.toFixed(2), elevation_max_m: +hi.toFixed(2), relief_m: +(hi - lo).toFixed(2),
+      encoding: '16-bit grayscale PNG, 0 = elevation_min, 65535 = elevation_max (linear)',
+      true_scale_hint: `位移强度 / 平面宽度 = ${((hi - lo) / (p.W * p.mpp)).toFixed(5)}`,
+      source: 'AWS Terrain Tiles (Mapzen terrarium)', void_pixels_filled: voids,
+    };
+    result = { png, name, meta };
+    $('outInfo').innerHTML =
+      `最低  <b>${lo.toFixed(1)} m</b>   最高  <b>${hi.toFixed(1)} m</b>\n落差  <b>${(hi - lo).toFixed(1)} m</b>\n` +
+      `文件  <b>${(png.size / 1048576).toFixed(2)} MB</b> · 16-bit 灰度\n` +
+      (voids ? `空洞  已修补 <b>${voids}</b> 像素\n` : '') +
+      `真实比例: 位移高度 = 平面宽度 × <b>${((hi - lo) / (p.W * p.mpp)).toFixed(4)}</b>`;
+    $('dlRow').style.display = 'flex';
+  } catch (err) {
+    $('outInfo').textContent = '出错: ' + err.message;
+  } finally {
+    btn.disabled = false; btn.textContent = '提取高度图'; prog.style.display = 'none';
+  }
+};
+
+// 源数据（SRTM）在雪峰、冰川处有空洞，表现为突兀的深坑（值可低到 0 甚至为负）。
+// 判定：把图分成约 400 m 的块取中位数；某像素比周围 3×3 块中位数的最大值低 1500 m 以上
+// （相当于数百米内出现近乎垂直的落差，真实地形不存在）即视为空洞；由外向内填补后平滑。
+function fillVoids(H, W, Hh, mpp) {
+  const B = Math.max(4, Math.min(96, Math.round(400 / mpp)));
+  const bw = Math.ceil(W / B), bh = Math.ceil(Hh / B), med = new Float32Array(bw * bh);
+  const st = Math.max(1, B >> 3), buf = [];
+  for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+    buf.length = 0;
+    for (let y = by * B; y < Math.min(Hh, by * B + B); y += st)
+      for (let x = bx * B; x < Math.min(W, bx * B + B); x += st) buf.push(H[y * W + x]);
+    buf.sort((p, q) => p - q); med[by * bw + bx] = buf[buf.length >> 1];
+  }
+  const ref = new Float32Array(bw * bh);
+  for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+    let m = -Infinity;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const x = bx + dx, y = by + dy;
+      if (x >= 0 && y >= 0 && x < bw && y < bh && med[y * bw + x] > m) m = med[y * bw + x];
+    }
+    ref[by * bw + bx] = m - 1500;
+  }
+  const isVoid = new Uint8Array(H.length); let seed = [];
+  for (let y = 0; y < Hh; y++) { const row = ((y / B) | 0) * bw;
+    for (let x = 0; x < W; x++) { const i = y * W + x;
+      if (H[i] < ref[row + ((x / B) | 0)] || H[i] < -12000) { isVoid[i] = 1; seed.push(i); } } }
+  if (!seed.length || seed.length > H.length * 0.3) return 0;
+  const nb = (i, f) => { const x = i % W, y = (i - x) / W;
+    if (x > 0) f(i - 1); if (x < W - 1) f(i + 1); if (y > 0) f(i - W); if (y < Hh - 1) f(i + W); };
+  // 空洞边缘被重采样抹软了，向外扩 3 像素
+  let list = seed.slice(), frontier = seed;
+  for (let d = 0; d < 3; d++) { const nf = [];
+    for (const i of frontier) nb(i, j => { if (!isVoid[j]) { isVoid[j] = 1; nf.push(j); list.push(j); } });
+    frontier = nf; }
+  const all = list, total = list.length;
+  while (list.length) {
+    const next = [], fills = [];
+    for (const i of list) { let s = 0, n = 0; nb(i, j => { if (!isVoid[j]) { s += H[j]; n++; } });
+      if (n) fills.push(i, s / n); else next.push(i); }
+    if (!fills.length) break;
+    for (let k = 0; k < fills.length; k += 2) { H[fills[k]] = fills[k + 1]; isVoid[fills[k]] = 0; }
+    list = next;
+  }
+  for (let it = 0; it < 30; it++) for (const i of all) { let s = 0, n = 0; nb(i, j => { s += H[j]; n++; }); H[i] = s / n; }
+  return total;
+}
+
+function download(blob, filename) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+$('dlPng').onclick = () => result && download(result.png, result.name + '.png');
+$('dlJson').onclick = () => result && download(new Blob([JSON.stringify(result.meta, null, 2)], { type: 'application/json' }), result.name + '.json');
+
+// ---------- 16-bit 灰度 PNG 编码 ----------
+const CRC = (() => { const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t; })();
+function crc32(bytes) { let c = 0xFFFFFFFF; for (let i = 0; i < bytes.length; i++) c = CRC[(c ^ bytes[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function chunk(type, data) {
+  const out = new Uint8Array(12 + data.length), dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
+async function encodePng16(u16, W, H) {
+  const stride = 1 + W * 2, raw = new Uint8Array(stride * H);
+  for (let y = 0; y < H; y++) {
+    let o = y * stride; raw[o++] = 1;                 // Sub 滤波，bpp = 2
+    let ph = 0, pl = 0;
+    for (let x = 0; x < W; x++) { const v = u16[y * W + x], h = v >> 8, l = v & 255;
+      raw[o++] = (h - ph) & 255; raw[o++] = (l - pl) & 255; ph = h; pl = l; }
+  }
+  const z = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+  const ihdr = new Uint8Array(13), dv = new DataView(ihdr.buffer);
+  dv.setUint32(0, W); dv.setUint32(4, H); ihdr[8] = 16; ihdr[9] = 0;
+  return new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', z), chunk('IEND', new Uint8Array(0))], { type: 'image/png' });
+}
+window.__test = { setBbox, planExtract, get result() { return result; } };
+</script>
+</body>
+</html>
